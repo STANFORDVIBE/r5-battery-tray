@@ -129,18 +129,42 @@ struct Loaded {
 static RESULT: Mutex<Option<Loaded>> = Mutex::new(None);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-type Job = Box<dyn FnOnce(&Dev) + Send>;
+static RETRY: Mutex<Option<(u64, Job)>> = Mutex::new(None);
+type Job = Box<dyn Fn(&Dev) -> (bool, Option<Settings>) + Send>;
+
+fn verify(d: &Dev, sent: bool, matches: impl Fn(&Settings) -> bool) -> (bool, Option<Settings>) {
+    let mut actual = d.read();
+    // После смены профиля мышь может ненадолго перестать отвечать.
+    if sent && !actual.as_ref().is_some_and(&matches) {
+        thread::sleep(Duration::from_millis(400));
+        actual = d.read();
+    }
+    (sent && actual.as_ref().is_some_and(matches), actual)
+}
+
+const WM_WRITE_ERROR: u32 = WM_APP + 13;
+type Task = Box<dyn FnOnce() + Send>;
+
+fn worker() -> std::sync::mpsc::Sender<Task> {
+    let (tx, rx) = std::sync::mpsc::channel::<Task>();
+    thread::spawn(move || {
+        for task in rx { task(); }
+    });
+    tx
+}
 
 // Выполнить запись (если есть) и перечитать всё с мыши; ответ придёт окну сообщением WM_LOADED.
 // Устаревшие ответы (пока шёл этот, начался новый) окно выбросит по номеру.
 fn run(hwnd: HWND, job: Option<Job>) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let hwnd = hwnd as isize;
-    thread::spawn(move || {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<Task>> = std::sync::OnceLock::new();
+    let task = move || {
+        let writing = job.is_some();
+        let mut saved = false;
         let _l = mouse::lock();
         let mut out = Loaded { seq, set: None, battery: None, wired: false, others: Vec::new() };
         let mut paths = mouse::paths();
-        let mut job = job;
         if cfg!(debug_assertions) && std::env::var_os("R5_FAKE").is_some() {
             // только для скриншотов без мыши: подставные настройки
             paths.clear();
@@ -154,10 +178,11 @@ fn run(hwnd: HWND, job: Option<Job>) {
                 continue;
             }
             let opening = job.is_none();
-            if let Some(j) = job.take() {
-                j(&d);
+            if let Some(j) = &job {
+                (saved, out.set) = j(&d);
+            } else {
+                out.set = d.read();
             }
-            out.set = d.read();
             if let (true, Some(cur)) = (opening, &out.set) {
                 // после переключения мышь ~0,35 с подгружает профиль и молчит — поэтому все профили читаем заранее
                 out.others = (1..=mouse::PROFILES).filter(|&n| n != cur.profile).filter_map(|n| d.read_profile(n)).collect();
@@ -167,9 +192,18 @@ fn run(hwnd: HWND, job: Option<Job>) {
             mouse::remember(&p);
             break;
         }
+        if writing && (!saved || out.set.is_none()) {
+            if seq == SEQ.load(Ordering::SeqCst) {
+                *RETRY.lock().unwrap_or_else(|e| e.into_inner()) = job.map(|j| (seq, j));
+            }
+            unsafe { PostMessageW(hwnd as HWND, WM_WRITE_ERROR, 0, seq as isize) };
+        }
         *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
         unsafe { PostMessageW(hwnd as HWND, WM_LOADED, 0, 0) };
-    });
+    };
+    if QUEUE.get_or_init(worker).send(Box::new(task)).is_err() {
+        unsafe { PostMessageW(hwnd as HWND, WM_WRITE_ERROR, 0, 0) };
+    }
 }
 
 // ───── создание ─────
@@ -250,8 +284,9 @@ pub fn factory_reset() {
         unsafe { KillTimer(p.hwnd, T_DPI) }; // недописанные DPI после сброса не нужны
         run(p.hwnd, Some(Box::new(|d| {
             if let Some(r) = d.cmd(1, 0, 0x85, &[]) {
-                d.reset_profile(r[7].max(1));
-            }
+                let p = r[7].max(1);
+                verify(d, d.reset_profile(p), |s| s.profile == p)
+            } else { (false, None) }
         })));
     });
 }
@@ -474,30 +509,30 @@ impl Panel {
         let job: Job = match act {
             Act::Stage(i) => {
                 s.active = i;
-                Box::new(move |d| { d.set_active(p, i); })
+                Box::new(move |d| verify(d, d.set_active(p, i), |s| s.profile == p && s.active == i))
             }
             Act::Poll(hz) => {
                 s.poll = hz;
-                Box::new(move |d| { d.set_poll(p, hz); })
+                Box::new(move |d| verify(d, d.set_poll(p, hz), |s| s.profile == p && s.poll == hz))
             }
             Act::Lod(c) => {
                 s.lod = c;
-                Box::new(move |d| { d.set_lod(p, c); })
+                Box::new(move |d| verify(d, d.set_lod(p, c), |s| s.profile == p && s.lod == c))
             }
             Act::Sleep(sec) => {
                 s.sleep_s = sec;
-                Box::new(move |d| { d.set_sleep(p, sec); })
+                Box::new(move |d| verify(d, d.set_sleep(p, sec), |s| s.profile == p && s.sleep_s == sec))
             }
             Act::Motion => {
                 s.motion_sync = !s.motion_sync;
                 let on = s.motion_sync;
-                Box::new(move |d| { d.set_motion_sync(p, on); })
+                Box::new(move |d| verify(d, d.set_motion_sync(p, on), |s| s.profile == p && s.motion_sync == on))
             }
             Act::Profile(_) | Act::Name => return,
             Act::Angle => {
                 s.angle_snap = !s.angle_snap;
                 let on = s.angle_snap;
-                Box::new(move |d| { d.set_angle_snap(p, on); })
+                Box::new(move |d| verify(d, d.set_angle_snap(p, on), |s| s.profile == p && s.angle_snap == on))
             }
         };
         self.flush_dpi();
@@ -529,7 +564,7 @@ impl Panel {
             Some(c) => c,
             None => Settings { profile: n, ..cur },
         });
-        run(self.hwnd, Some(Box::new(move |d| { d.set_profile(n); })));
+        run(self.hwnd, Some(Box::new(move |d| verify(d, d.set_profile(n), |s| s.profile == n))));
         self.render();
     }
 
@@ -561,8 +596,13 @@ impl Panel {
     fn finish_edit(&mut self, save: bool) {
         if let Some((i, buf)) = self.editing.take() {
             if save {
-                self.names[i] = buf.trim().to_string();
-                save_names(&self.names);
+                let mut names = self.names.clone();
+                names[i] = buf.trim().to_string();
+                if save_names(&names_path(), &names).is_ok() {
+                    self.names = names;
+                } else {
+                    unsafe { PostMessageW(self.hwnd, WM_WRITE_ERROR, 1, 0) };
+                }
             }
         }
     }
@@ -575,7 +615,7 @@ impl Panel {
         }
         if let Some(s) = &self.set {
             let (p, stages) = (s.profile, s.stages.clone());
-            run(self.hwnd, Some(Box::new(move |d| { d.set_stages(p, &stages); })));
+            run(self.hwnd, Some(Box::new(move |d| verify(d, d.set_stages(p, &stages), |s| s.profile == p && s.stages == stages))));
         }
     }
 
@@ -1162,6 +1202,26 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             anim_loop();
             Some(())
         }
+        WM_WRITE_ERROR => {
+            let title = w("R5 Battery Tray");
+            let current = || lp != 0 && lp as u64 == SEQ.load(Ordering::SeqCst);
+            if wp == 1 {
+                MessageBoxW(hwnd, w("Имя профиля не сохранено. Проверь доступ к папке R5BatteryTray.").as_ptr(),
+                    title.as_ptr(), MB_ICONWARNING);
+            } else if current() {
+                let retry = RETRY.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let text = w("Мышь не подтвердила настройку. Проверь подключение. Повторить запись?");
+                if MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_ICONWARNING | MB_RETRYCANCEL | MB_DEFBUTTON2) == IDRETRY {
+                    if let Some((seq, job)) = retry {
+                        if current() && seq == lp as u64 { run(hwnd, Some(job)); }
+                    }
+                }
+            } else {
+                MessageBoxW(hwnd, w("Мышь не подтвердила одно из предыдущих изменений. Проверь настройки.").as_ptr(),
+                    title.as_ptr(), MB_ICONWARNING);
+            }
+            return 0;
+        }
         WM_LOADED => with(|p| p.loaded()),
         WM_CLOSE_PANEL => with(|p| p.close()),
         WM_ACTIVATE => {
@@ -1191,18 +1251,39 @@ fn load_names() -> [String; 3] {
     std::array::from_fn(|_| lines.next().unwrap_or("").trim().to_string())
 }
 
-fn save_names(names: &[String; 3]) {
-    let p = names_path();
+fn save_names(p: &std::path::Path, names: &[String; 3]) -> std::io::Result<()> {
     if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let _ = std::fs::write(p, names.join("
-"));
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, names.join("\n"))?;
+    std::fs::rename(tmp, p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_changes_keep_order() {
+        let queue = worker();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for n in 0..100 {
+            let tx = tx.clone();
+            queue.send(Box::new(move || {
+                if n == 0 { thread::sleep(Duration::from_millis(30)); }
+                tx.send(n).unwrap();
+            })).unwrap();
+        }
+        drop(tx);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn profile_write_reports_failure() {
+        let invalid = std::env::current_exe().unwrap().join("profiles.txt");
+        assert!(save_names(&invalid, &Default::default()).is_err());
+    }
 
     // В конце анимации кадр — ровно снимок на своём месте; в начале — ничего
     #[test]
